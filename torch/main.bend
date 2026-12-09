@@ -5025,3 +5025,224 @@ def Train.save(~P: Type, ~X: Type, ~Y: Type, ~S: Type, ~m: Layer<P, X, Y, S>, +p
       tsa_mv(~P, ~X, ~Y, ~S, ~m, path, mm, vv, g, cfg, p1, p2, l, Layer.store(P, X, Y, S, m, p, Array.new(F32, depth(U32.to_nat(((3 * Layer.count(P, X, Y, S, m) : U32) + 2 : U32))), 0.0), 0))
     case Train{p, g, Packed{t}, +cfg, +p1, +p2, +l}:
       tsp(~P, ~X, ~Y, ~S, ~m, path, p, g, cfg, p1, p2, l, pt_cells(t))
+# =====================================================================================================
+# BatchNorm2d: per-channel normalisation over a whole batch, with running statistics.
+#
+# P is Two<LN<c>, LN<c>>: the gain and bias (trained) and the running mean and variance (buffers).
+# The forward updates the buffers while training and reads them instead of the batch's while not,
+# and returns the updated P -- Train.step already adopts the P a forward returns (ts2..ts4g), so
+# no record changes. The mode is a compile-time argument, as `par` is: one binary, one mode.
+#
+# Images are channels last: x is (n*hw) rows of c channels; a statistic is per channel over every
+# row. Buffers move by momentum `mom` (PyTorch's 0.1); the running variance is updated unbiased
+# and the normalisation uses the biased one, as PyTorch does.
+# =====================================================================================================
+
+type BNS<-rows: Nat, -c: Nat> is Type:
+  BNS{mu: TA.Mat<1n, c>, var: TA.Mat<1n, c>, x: TA.Mat<rows, c>}
+
+# what the cell loop hands back: every array it read, intact, plus the output
+type RY<-rows: Nat, -c: Nat> is Type:
+  RY{x: TA.Mat<rows, c>, y: TA.Mat<rows, c>, mu: TA.Mat<1n, c>, var: TA.Mat<1n, c>, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>}
+
+def bn_sub(+a: F32, +b: F32) -> F32: (a - b : F32)
+def bn_add(+a: F32, +b: F32) -> F32: (a + b : F32)
+def bn_mul(+a: F32, +b: F32) -> F32: (a * b : F32)
+def bn_rsqrt(+v: F32) -> F32: (1.0 / F32.sqrt(v) : F32)
+
+type R6 is Type:
+  R6{x: Array<F32> & F32, y: Array<F32>, mu: Array<F32> & F32, var: Array<F32> & F32,
+     g: Array<F32> & F32, b: Array<F32> & F32, idx: U32, j: U32}
+
+# y[idx] = ((x[idx] - mu[j]) * rsqrt(var[j] + eps)) * g[j] + b[j], in that order
+def cells(+left: Nat, +c: U32, +eps: F32, s: R6) -> R6:
+  match left s:
+    case 0n rr:
+      rr
+    case 1n+q R6{Tuple{xa, +xv}, y, Tuple{mua, +muv}, Tuple{va, +varv}, Tuple{ga, +gv}, Tuple{ba, +bv}, +idx, +j}:
+      +rv = bn_rsqrt((varv + eps : F32))
+      +yv = ((((xv - muv : F32) * rv : F32) * gv : F32) + bv : F32)
+      +j2 = U32.mod(U32.add(j, 1), c)
+      +i2 = U32.add(idx, 1)
+      cells(q, c, eps, R6{Array.get(F32, xa, i2), Array.set(F32, y, idx, yv), Array.get(F32, mua, j2), Array.get(F32, va, j2), Array.get(F32, ga, j2), Array.get(F32, ba, j2), i2, j2})
+
+def fin(-rows: Nat, -c: Nat, r: R6) -> RY<rows, c>:
+  match r:
+    case R6{Tuple{xa, +xv}, y, Tuple{mua, +muv}, Tuple{va, +varv}, Tuple{ga, +gv}, Tuple{ba, +bv}, +idx, +j}:
+      RY{TA.Mat{xa}, TA.Mat{y}, TA.Mat{mua}, TA.Mat{va}, TA.Mat{ga}, TA.Mat{ba}}
+
+def norm(+rows: Nat, +c: Nat, +eps: F32, x: TA.Mat<rows, c>, mu: TA.Mat<1n, c>, var: TA.Mat<1n, c>, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>) -> RY<rows, c>:
+  match x mu var g b:
+    case TA.Mat{xa} TA.Mat{mua} TA.Mat{va} TA.Mat{ga} TA.Mat{ba}:
+      fin(rows, c, cells(Nat.mul(rows, c), U32.from_nat(c), eps,
+        R6{Array.get(F32, xa, 0), zeros_a(Nat.mul(rows, c)), Array.get(F32, mua, 0), Array.get(F32, va, 0), Array.get(F32, ga, 0), Array.get(F32, ba, 0), 0, 0}))
+
+# ---- statistics ----
+
+def bn_z(-r: Nat, -c: Nat, p: TA.MPair<r, c>) -> TA.Mat<r, c>:
+  match p:
+    case TA.MPair{a, b}:
+      a
+
+def bn_z1(-c: Nat, r: TA.MPair<1n, c>) -> TA.Mat<1n, c>:
+  bn_z(1n, c, r)
+
+def bn_s(+rows: Nat, +c: Nat, r: TA.MColSum<rows, c>) -> TA.Mat<1n, c>:
+  match r:
+    case TA.MColSum{a, s}:
+      s
+
+def bn_mean(+rows: Nat, +c: Nat, x: TA.Mat<rows, c>) -> TA.Mat<1n, c>:
+  bn_z1(c, Ew.zip(~bn_mul, 1n, c, bn_s(rows, c, TA.Mat.col_sums(rows, c, x)),
+    TA.Mat.fill(1n, c, (1.0 / F32.from_nat(rows) : F32))))
+
+# x squared: a rows x c copy, the prototype's one full copy
+def bn_sq2(+rows: Nat, +c: Nat, mm: TA.MM2<rows, c>) -> TA.Mat<rows, c>:
+  match mm:
+    case TA.MM2{a, b}:
+      bn_z(rows, c, Ew.zip(~bn_mul, rows, c, a, b))
+
+def bn_sq(+rows: Nat, +c: Nat, x: TA.Mat<rows, c>) -> TA.Mat<rows, c>:
+  bn_sq2(rows, c, TA.Mat.clone(rows, c, x))
+
+def bc_go(+left: Nat, +c: U32, +j: U32, +idx: U32, r: Array<F32> & F32, y: Array<F32>) -> Array<F32>:
+  match left r:
+    case 0n Tuple{a, v}:
+      y
+    case 1n+q Tuple{a, +v}:
+      bc_go(q, c, U32.mod(U32.add(j, 1), c), U32.add(idx, 1), Array.get(F32, a, U32.mod(U32.add(j, 1), c)), Array.set(F32, y, idx, v))
+
+def bc(+rows: Nat, +c: Nat, v: TA.Mat<1n, c>) -> TA.Mat<rows, c>:
+  match v:
+    case TA.Mat{va}:
+      TA.Mat{bc_go(Nat.mul(rows, c), U32.from_nat(c), 0, (0 : U32), Array.get(F32, va, 0), zeros_a(Nat.mul(rows, c)))}
+
+def bn_subm(+rows: Nat, +c: Nat, x: TA.Mat<rows, c>, v: TA.Mat<1n, c>) -> TA.Mat<rows, c>:
+  bn_z(rows, c, Ew.zip(~bn_sub, rows, c, x, bc(rows, c, v)))
+
+# the biased variance, two passes
+def bn_var(+rows: Nat, +c: Nat, x: TA.Mat<rows, c>, mu: TA.Mat<1n, c>) -> TA.Mat<1n, c>:
+  bn_mean(rows, c, bn_sq(rows, c, bn_subm(rows, c, x, mu)))
+
+def bn_r(+c: Nat, +eps: F32, x: TA.Mat<1n, c>) -> TA.Mat<1n, c>:
+  Ew.map(~bn_rsqrt, 1n, c, bn_z1(c, Ew.zip(~bn_add, 1n, c, x, TA.Mat.fill(1n, c, eps))))
+
+# old * (1 - mom) + new * mom, in three passes, each op rounding once
+def unbias1(+c: Nat, +rows: Nat, v: TA.Mat<1n, c>) -> TA.Mat<1n, c>:
+  bn_z1(c, Ew.zip(~bn_mul, 1n, c, v, TA.Mat.fill(1n, c, (F32.from_nat(rows) / F32.from_nat(Nat.sub(rows, 1n)) : F32))))
+
+# ---- the buffer update: one loop over both pairs, writing into fresh arrays ----
+# old and new are read and handed on; out is new. Two pairs at once, because a function may
+# only read each array from one loop.
+
+type R7 is Type:
+  R7{ma: Array<F32> & F32, na: Array<F32> & F32, mv: Array<F32> & F32, nv: Array<F32> & F32,
+     mo: Array<F32>, vo: Array<F32>, idx: U32}
+
+def ema_go(+left: Nat, +cold: F32, +mom: F32, +fm: F32, +fv: F32, s: R7) -> R7:
+  match left s:
+    case 0n rr:
+      rr
+    case 1n+q R7{Tuple{ma, +mv}, Tuple{na, +nv}, Tuple{mv2, +vv}, Tuple{nv2, +wv}, mo, vo, +idx}:
+      +i2 = U32.add(idx, 1)
+      ema_go(q, cold, mom, fm, fv, R7{Array.get(F32, ma, i2), Array.get(F32, na, i2), Array.get(F32, mv2, i2), Array.get(F32, nv2, i2),
+        Array.set(F32, mo, idx, (((cold * mv : F32) + (mom * (nv * fm : F32) : F32) : F32))),
+        Array.set(F32, vo, idx, (((cold * vv : F32) + (mom * (wv * fv : F32) : F32) : F32))), i2})
+
+# what the update yields: the new running values, and the values it ran on (the state keeps those)
+type EU<-c: Nat> is Type:
+  EU{mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu: TA.Mat<1n, c>, var_b: TA.Mat<1n, c>}
+
+def ema_fin(+c: Nat, r: R7) -> EU<c>:
+  match r:
+    case R7{Tuple{ma, +mv}, Tuple{na, +nv}, Tuple{mv2, +vv}, Tuple{nv2, +wv}, mo, vo, +idx}:
+      EU{TA.Mat{mo}, TA.Mat{vo}, TA.Mat{ma}, TA.Mat{mv2}}
+
+def cells1(-c: Nat, m: TA.Mat<1n, c>) -> Array<F32>:
+  match m:
+    case TA.Mat{a}:
+      a
+
+def ema2(+c: Nat, +rows: Nat, +mom: F32, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu: TA.Mat<1n, c>, var_b: TA.Mat<1n, c>) -> EU<c>:
+  ema_fin(c, ema_go(c, (1.0 - mom : F32), mom, 1.0, (F32.from_nat(rows) / F32.from_nat(Nat.sub(rows, 1n)) : F32),
+    R7{Array.get(F32, cells1(c, mean), 0), Array.get(F32, cells1(c, mu), 0),
+      Array.get(F32, cells1(c, var), 0), Array.get(F32, cells1(c, var_b), 0),
+      zeros_a(c), zeros_a(c), 0}))
+
+# ---- forward ----
+def bn_f5(+rows: Nat, +c: Nat, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, y: TA.Mat<rows, c>, x: TA.Mat<rows, c>, eu: EU<c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match eu:
+    case EU{m2, v2, mu2, var2}:
+      Fwd{Two{LN{g, b}, LN{m2, v2}}, y, BNS{mu2, var2, x}}
+
+def bn_f4(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, ry: RY<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match train ry:
+    case True{} RY{x, y, mu, var_b, g, b}:
+      bn_f5(rows, c, g, b, y, x, ema2(c, rows, mom, mean, var, mu, var_b))
+    case False{} RY{x, y, mu, var_b, g, b}:
+      Fwd{Two{LN{g, b}, LN{mean, var}}, y, BNS{mu, var_b, x}}
+
+# eval: the running statistics are both the normalisation and the returned buffers, so the cell
+# loop's own copies (it hands every array back) are the ones that go into P
+def bn_e3(-rows: Nat, -c: Nat, x: TA.Mat<rows, c>, y: TA.Mat<rows, c>, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, v1: TA.Mat<1n, c>, v2: TA.Mat<1n, c>, mmu: TA.MM2<1n, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match mmu:
+    case TA.MM2{m1, m2}:
+      Fwd{Two{LN{g, b}, LN{m1, v1}}, y, BNS{m2, v2, x}}
+
+def bn_e2(-rows: Nat, -c: Nat, x: TA.Mat<rows, c>, y: TA.Mat<rows, c>, mu: TA.Mat<1n, c>, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mvar: TA.MM2<1n, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match mvar:
+    case TA.MM2{v1, v2}:
+      bn_e3(rows, c, x, y, g, b, v1, v2, TA.Mat.clone(1n, c, mu))
+
+# eval: the running statistics are both the normalisation and the returned buffers, so the cell
+# loop's own copies (it hands every array back) are split here, 1 x c each
+def bn_e1(-rows: Nat, -c: Nat, ry: RY<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match ry:
+    case RY{x, y, mu, var, g, b}:
+      bn_e2(rows, c, x, y, mu, g, b, TA.Mat.clone(1n, c, var))
+
+def bn_t2(-rows: Nat, -c: Nat, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, x: TA.Mat<rows, c>, y: TA.Mat<rows, c>, eu: EU<c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match eu:
+    case EU{m2, v2, mu2, var2}:
+      Fwd{Two{LN{g, b}, LN{m2, v2}}, y, BNS{mu2, var2, x}}
+
+# train: the batch's statistics normalise, and the buffers move from them
+def bn_t1(+rows: Nat, +c: Nat, +mom: F32, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, ry: RY<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match ry:
+    case RY{x, y, mu, var_b, g, b}:
+      bn_t2(rows, c, g, b, x, y, ema2(c, rows, mom, mean, var, mu, var_b))
+
+def bn_f3(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu_b: TA.Mat<1n, c>, var_b: TA.Mat<1n, c>, x: TA.Mat<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match train:
+    case True{}:
+      bn_t1(rows, c, mom, mean, var, norm(rows, c, eps, x, mu_b, var_b, g, b))
+    case False{}:
+      bn_e1(rows, c, norm(rows, c, eps, x, mean, var, g, b))
+
+def bn_f2d(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, x1: TA.Mat<rows, c>, x2: TA.Mat<rows, c>, mmu: TA.MM2<1n, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match mmu:
+    case TA.MM2{mu1, mu2}:
+      bn_f3(rows, c, train, mom, eps, g, b, mean, var, mu2, bn_var(rows, c, x1, mu1), x2)
+
+def bn_f2c(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu_b: TA.Mat<1n, c>, x1: TA.Mat<rows, c>, x2: TA.Mat<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  bn_f2d(rows, c, train, mom, eps, g, b, mean, var, x1, x2, TA.Mat.clone(1n, c, mu_b))
+
+def bn_f2b(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu_b: TA.Mat<1n, c>, mm: TA.MM2<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match mm:
+    case TA.MM2{x1, x2}:
+      bn_f2c(rows, c, train, mom, eps, g, b, mean, var, mu_b, x1, x2)
+
+def bn_f2(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mu_b: TA.Mat<1n, c>, x: TA.Mat<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  bn_f2b(rows, c, train, mom, eps, g, b, mean, var, mu_b, TA.Mat.clone(rows, c, x))
+
+# the cell loop hands x, mu and var back, so the buffers, the state and the output all come from one pass
+
+def bn_f1(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, g: TA.Mat<1n, c>, b: TA.Mat<1n, c>, mean: TA.Mat<1n, c>, var: TA.Mat<1n, c>, mm: TA.MM2<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match mm:
+    case TA.MM2{x1, x2}:
+      bn_f2(rows, c, train, mom, eps, g, b, mean, var, bn_mean(rows, c, x1), x2)
+
+def bn_fwd(+rows: Nat, +c: Nat, +train: Bool, +mom: F32, +eps: F32, p: Two<LN<c>, LN<c>>, x: TA.Mat<rows, c>) -> Fwd<Two<LN<c>, LN<c>>, TA.Mat<rows, c>, BNS<rows, c>>:
+  match p x:
+    case Two{LN{g, b}, LN{mean, var}} TA.Mat{xa}:
+      bn_f1(rows, c, train, mom, eps, g, b, mean, var, TA.Mat.clone(rows, c, TA.Mat{xa}))
